@@ -10,20 +10,24 @@ use std::time::Duration;
 use acp_thread::{AcpThread, AgentConnection as _};
 use agent::{NativeAgent, NativeAgentConnection, Templates, ThreadStore};
 use agent_client_protocol::v2::schema as acp_v2;
+use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use futures::future::{FutureExt as _, Shared};
 use gpui::{App, AppContext as _, AsyncApp, Entity, Task};
-use language_model::LanguageModelRegistry;
+use language_model::{LanguageModelProviderId, LanguageModelRegistry};
 use project::Project;
 use serde_json::{Map, Value, json};
+use settings::Settings as _;
 use util::path_list::PathList;
 
 use crate::app::{self, AppState};
 use crate::rpc::{Incoming, Lines, Peer, RpcError};
 use crate::session::Session;
 
-/// How long a new session waits for a model: reading keys and asking providers what they have.
-const MODEL_WAIT: Duration = Duration::from_secs(15);
+/// How long lists of models may take, once every key has been looked for.
+const MODEL_WAIT: Duration = Duration::from_secs(10);
+/// How long looking for keys may take: macOS may be asking the person whether to allow it.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
 /// How long it waits for a folder's files to be listed. A huge one goes on without.
 const SCAN_WAIT: Duration = Duration::from_secs(5);
 
@@ -238,17 +242,34 @@ impl Server {
             })
         };
         let step = Duration::from_millis(100);
-        let mut waited = Duration::ZERO;
-        while !has_model(cx) && waited < MODEL_WAIT {
-            // With every key looked for, only lists of models can still be on their way.
-            if self.signed_in.peek().is_some() {
-                waited += step * 3;
+        let mut signing_in = Duration::ZERO;
+        let mut listing = Duration::ZERO;
+        while !has_model(cx) && signing_in < SIGN_IN_WAIT && listing < MODEL_WAIT {
+            // Asked, not peeked at: a shared future only moves when it's polled.
+            if self.signed_in.clone().now_or_never().is_some() {
+                listing += step;
+            } else {
+                signing_in += step;
             }
-            waited += step;
             cx.background_executor().timer(step).await;
         }
         if has_model(cx) {
             return Ok(());
+        }
+        // The provider is set up, but no longer offers the model Zed's settings name.
+        let missing = cx.update(|cx| {
+            let chosen = AgentSettings::get_global(cx).default_model.clone()?;
+            let id = LanguageModelProviderId::from(chosen.provider.0.clone());
+            let provider = LanguageModelRegistry::global(cx).read(cx).provider(&id)?;
+            provider.is_authenticated(cx).then_some(chosen.model)
+        });
+        if let Some(model) = missing {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "Zed's settings use {model}, which isn't available outside Zed or is gone. Choose another model in Zed's agent settings."
+                ),
+            ));
         }
         Err(RpcError::new(
             RpcError::AUTH_REQUIRED,

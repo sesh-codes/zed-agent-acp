@@ -15,6 +15,10 @@
 
 **Zed's hosted models don't work here**, as it never signs in to Zed. Add a provider's own key. It sends Zed no telemetry.
 
+OpenCode's free models don't either: OpenCode only allows them inside OpenCode, so Zed leaves them out.
+
+On a Mac, the first session asks whether it may read a key you saved in Zed. **Always Allow** saves being asked each time.
+
 A project's folder counts as trusted, since you started an agent in it: its `.zed/settings.json` applies, MCP servers included.
 
 ### One thread in two places
