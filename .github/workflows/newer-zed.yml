@@ -1,0 +1,68 @@
+# Tries the bridge in the newest Zed each week, and says in an issue whether it still fits.
+name: Newer Zed
+on:
+  schedule: [{ cron: "23 9 * * 4" }]
+  workflow_dispatch:
+    inputs:
+      tag: { description: "A Zed version to try, such as v1.33.0 (the newest without one)" }
+permissions:
+  contents: read
+
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      tag: ${{ steps.newest.outputs.tag }}
+      commit: ${{ steps.newest.outputs.commit }}
+      fits: ${{ steps.check.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag="${TAG:-$(gh api repos/zed-industries/zed/releases/latest --jq .tag_name)}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          read -r ours _ < zed-version
+          if [ "$tag" = "$ours" ]; then echo "Already on $tag"; exit 0; fi
+          git clone --quiet --depth 1 --branch "$tag" https://github.com/zed-industries/zed zed
+          commit=$(git -C zed rev-parse HEAD)
+          echo "$tag $commit" > zed-version
+          { echo "tag=$tag"; echo "commit=$commit"; } >> "$GITHUB_OUTPUT"
+      - if: steps.newest.outputs.tag
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          cd zed && ./script/linux
+      - id: check
+        if: steps.newest.outputs.tag
+        continue-on-error: true
+        env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "false" }
+        run: ./build.sh check
+
+  say:
+    needs: try
+    if: needs.try.outputs.tag && !inputs.tag
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.try.outputs.tag }}
+          COMMIT: ${{ needs.try.outputs.commit }}
+          FITS: ${{ needs.try.outputs.fits }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Zed $TAG is out"
+          if [ "$FITS" = success ]; then
+            body="The bridge compiles with it. Put \`$TAG $COMMIT\` in \`zed-version\`, run Build, then tag a release."
+          else
+            body="The bridge doesn't compile with it: $RUN"
+          fi
+          said=$(gh issue list --state all --limit 200 --json title --jq '.[].title')
+          grep -Fxq "$title" <<< "$said" ||
+            gh issue create --title "$title" --body "$body"
