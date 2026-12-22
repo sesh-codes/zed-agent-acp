@@ -1,5 +1,5 @@
 //! Puts `zed-agent-acp` through a conversation, as a client would, with a stand-in model and an
-//! empty home. Usage: rehearsal PROGRAM [--log]
+//! empty home. Usage: rehearsal PROGRAM [--log], or `rehearsal serve` for the model alone.
 
 mod model;
 
@@ -209,7 +209,14 @@ fn done(what: &str) {
 
 fn main() {
     let mut arguments = std::env::args().skip(1);
-    let program = PathBuf::from(arguments.next().expect("usage: rehearsal PROGRAM [--log]"))
+    let program = arguments.next().expect("usage: rehearsal PROGRAM [--log]");
+    if program == "serve" {
+        println!("http://127.0.0.1:{}", model::serve());
+        loop {
+            std::thread::park();
+        }
+    }
+    let program = PathBuf::from(program)
         .canonicalize()
         .expect("the program is there");
     let log = arguments.next().as_deref() == Some("--log");
