@@ -2,21 +2,36 @@
 name: Build
 on:
   workflow_dispatch:
+    inputs:
+      only: { description: "One platform, such as darwin-aarch64 (all of them without one)" }
   push:
     tags: ["v*"]
 permissions:
   contents: read
 
 jobs:
+  platforms:
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - id: list
+        env:
+          ONLY: ${{ inputs.only }}
+          ALL: >-
+            [{"name":"darwin-aarch64","runner":"macos-15","target":"aarch64-apple-darwin"},
+            {"name":"darwin-x86_64","runner":"macos-15","target":"x86_64-apple-darwin"},
+            {"name":"linux-x86_64","runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
+            {"name":"linux-aarch64","runner":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"}]
+        run: |
+          jq -c --arg only "$ONLY" '"list=" + (map(select($only == "" or .name == $only)) | tojson)' -r <<< "$ALL" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: platforms
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: darwin-aarch64, runner: macos-15, target: aarch64-apple-darwin }
-          - { name: darwin-x86_64, runner: macos-15, target: x86_64-apple-darwin }
-          - { name: linux-x86_64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { name: linux-aarch64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+        include: ${{ fromJSON(needs.platforms.outputs.list) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
     env:
