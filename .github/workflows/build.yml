@@ -19,8 +19,8 @@ jobs:
         env:
           ONLY: ${{ inputs.only }}
           ALL: >-
-            [{"name":"darwin-aarch64","runner":"macos-15","target":"aarch64-apple-darwin"},
-            {"name":"darwin-x86_64","runner":"macos-15","target":"x86_64-apple-darwin"},
+            [{"name":"darwin-aarch64","runner":"macos-26","target":"aarch64-apple-darwin"},
+            {"name":"darwin-x86_64","runner":"macos-26","target":"x86_64-apple-darwin"},
             {"name":"linux-x86_64","runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
             {"name":"linux-aarch64","runner":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"}]
         run: |
