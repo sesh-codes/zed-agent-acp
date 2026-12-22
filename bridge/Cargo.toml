@@ -1,0 +1,58 @@
+[package]
+name = "zed_agent_acp"
+version = "0.1.0"
+publish.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "zed-agent-acp"
+path = "src/main.rs"
+
+# Dependencies come from Zed's workspace: `build.sh` puts this folder in it as
+# `crates/zed_agent_acp`.
+[dependencies]
+acp_thread.workspace = true
+agent.workspace = true
+agent-client-protocol.workspace = true
+agent_settings.workspace = true
+agent_skills.workspace = true
+agent_ui.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+client.workspace = true
+db.workspace = true
+env_logger.workspace = true
+extension.workspace = true
+fs.workspace = true
+futures.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui_tokio.workspace = true
+language.workspace = true
+language_extension.workspace = true
+language_model.workspace = true
+language_models.workspace = true
+languages = { workspace = true, features = ["load-grammars"] }
+log.workspace = true
+managed_resources.workspace = true
+paths.workspace = true
+project.workspace = true
+prompt_store.workspace = true
+release_channel.workspace = true
+reqwest_client.workspace = true
+sandbox.workspace = true
+serde_json.workspace = true
+settings.workspace = true
+settings_json.workspace = true
+terminal_view.workspace = true
+theme.workspace = true
+theme_settings.workspace = true
+util.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sandbox_linux.workspace = true
