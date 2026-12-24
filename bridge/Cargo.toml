@@ -1,6 +1,6 @@
 [package]
 name = "zed_agent_acp"
-version = "0.1.1"
+version = "0.2.0"
 publish.workspace = true
 edition.workspace = true
 license = "GPL-3.0-or-later"
@@ -24,6 +24,8 @@ agent_ui.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 client.workspace = true
+cloud_api_types.workspace = true
+credentials_provider.workspace = true
 db.workspace = true
 env_logger.workspace = true
 extension.workspace = true
@@ -44,6 +46,7 @@ project.workspace = true
 prompt_store.workspace = true
 release_channel.workspace = true
 reqwest_client.workspace = true
+rpc.workspace = true
 sandbox.workspace = true
 serde_json.workspace = true
 settings.workspace = true
@@ -51,8 +54,11 @@ settings_json.workspace = true
 terminal_view.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
+tiny_http.workspace = true
+url.workspace = true
 util.workspace = true
 uuid.workspace = true
+zed_credentials_provider.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sandbox_linux.workspace = true

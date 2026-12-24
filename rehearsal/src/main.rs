@@ -2,15 +2,78 @@
 //! empty home. Usage: rehearsal PROGRAM [--log], or `rehearsal serve` for the model alone.
 
 mod model;
+mod zed;
 
 use std::collections::VecDeque;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+/// The program, with nothing of this machine's but the system's own commands.
+fn command(program: &Path, home: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    // `home/bin` has a browser that only notes the page.
+    let path = format!("{}/bin:/usr/bin:/bin:/usr/sbin:/sbin", home.display());
+    command.envs([
+        ("PATH", path.as_str()),
+        ("SHELL", "/bin/bash"),
+        ("RUST_LOG", "warn"),
+        // The real keychain is the person's.
+        ("ZED_AGENT_ACP_NO_KEYCHAIN", "1"),
+    ]);
+    command.env("HOME", home).current_dir(home);
+    command
+}
+
+/// The page the browser was asked to open, once it was.
+fn opened(home: &Path) -> String {
+    let note = home.join("opened");
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if let Ok(page) = std::fs::read_to_string(&note)
+            && page.ends_with('\n')
+        {
+            std::fs::remove_file(&note).unwrap();
+            return page.trim().to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("no page was opened");
+}
+
+/// Goes to a page as a browser does, on through its redirects. The last page's text.
+fn browse(page: &str) -> String {
+    let mut page = page.to_owned();
+    for _ in 0..5 {
+        let rest = page.strip_prefix("http://").expect("this machine's");
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let mut stream = TcpStream::connect(host).expect("somebody listens");
+        write!(
+            stream,
+            "GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let next = answer.lines().find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("location")
+                .then(|| value.to_owned())
+        });
+        match next {
+            Some(next) => page = next,
+            None => return answer,
+        }
+    }
+    panic!("round in circles");
+}
 
 struct Client {
     child: Child,
@@ -25,14 +88,7 @@ struct Client {
 
 impl Client {
     fn start(program: &Path, home: &Path, key: bool, log: bool) -> Self {
-        let mut command = Command::new(program);
-        command.env_clear();
-        command.envs([
-            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
-            ("SHELL", "/bin/bash"),
-            ("RUST_LOG", "warn"),
-        ]);
-        command.env("HOME", home).current_dir(home);
+        let mut command = command(program, home);
         if key {
             command.env("ANTHROPIC_API_KEY", "stand-in");
         }
@@ -69,6 +125,7 @@ impl Client {
             }),
         );
         assert_eq!(hello["result"]["agentInfo"]["name"], "zed-agent-acp");
+        assert_eq!(hello["result"]["authMethods"][0]["id"], "zed-account");
         client
     }
 
@@ -424,5 +481,128 @@ fn main() {
         "settings.json changed"
     );
     done("settings.json is as it was");
+    hosted_models(&program, &home, &settings_file, port, log);
     std::fs::remove_dir_all(&home).ok();
+}
+
+/// Signing in to a Zed account, and Zed's own models.
+fn hosted_models(program: &Path, home: &Path, settings_file: &Path, port: u16, log: bool) {
+    let settings = json!({ "server_url": format!("http://127.0.0.1:{port}") }).to_string();
+    std::fs::write(settings_file, &settings).unwrap();
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    for name in ["open", "xdg-open"] {
+        let browser = home.join("bin").join(name);
+        let script = format!("#!/bin/sh\necho \"$1\" > '{}/opened'\n", home.display());
+        std::fs::write(&browser, script).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &browser,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let login = home.join(if cfg!(target_os = "macos") {
+        "Library/Application Support/zed-agent-acp/login.json"
+    } else {
+        ".local/share/zed-agent-acp/login.json"
+    });
+    let new = json!({ "cwd": home.join("project"), "mcpServers": [] });
+    let terminal = |argument: &str| {
+        let child = command(program, home)
+            .arg(argument)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::spawn(move || {
+            let output = child.wait_with_output().unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(output.status.success(), "{text}");
+            text
+        })
+    };
+
+    // One that's running when the person signs in elsewhere.
+    let mut waiting = Client::start(program, home, false, log);
+    let refused = waiting.ask("session/new", new.clone());
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    assert_eq!(
+        waiting.ask("auth/status", json!({}))["result"]["state"],
+        "unauthenticated"
+    );
+    let signing_in = terminal("--sign-in");
+    let page = opened(home);
+    let answer = browse(&page);
+    assert!(answer.contains("You can close this page."), "{answer}");
+    let said = signing_in.join().unwrap();
+    assert!(said.contains(&page), "{said}");
+    assert!(
+        said.contains("Signed in to Zed as ada (Zed Pro)."),
+        "{said}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&login).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    done("signs in to Zed from a terminal");
+
+    let created = waiting.ask("session/new", new.clone());
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    assert_eq!(
+        option(&created["result"]["configOptions"], "model")["currentValue"],
+        "zed.dev/claude-hosted"
+    );
+    let (answer, updates) = waiting.prompt(&session, "hello");
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(
+        text(&updates, "agent_message_chunk"),
+        "Hello from the stand-in, word by word."
+    );
+    let status = waiting.ask("auth/status", json!({}));
+    assert_eq!(status["result"]["state"], "authenticated", "{status}");
+    assert_eq!(status["result"]["accounts"][0]["label"], "Zed Pro");
+    done("one of Zed's hosted models answers");
+
+    assert_eq!(waiting.ask("logout", json!({}))["error"], Value::Null);
+    let refused = waiting.ask("session/new", new.clone());
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    assert!(!login.exists());
+    waiting.leave();
+    done("signs out");
+
+    let mut client = Client::start(program, home, false, log);
+    let signing_in = client.send("authenticate", json!({ "methodId": "zed-account" }));
+    browse(&opened(home));
+    let answer = client.answer(signing_in);
+    assert_eq!(answer["error"], Value::Null, "{answer}");
+    let created = client.ask("session/new", new.clone());
+    assert!(created["result"]["sessionId"].is_string(), "{created}");
+    client.leave();
+    done("signs in when the client asks");
+
+    zed::IS_FREE.store(true, Ordering::SeqCst);
+    let mut client = Client::start(program, home, false, log);
+    let refused = client.ask("session/new", new.clone());
+    let message = refused["error"]["message"].to_string();
+    assert!(message.contains("your plan doesn't include"), "{refused}");
+    client.leave();
+    zed::IS_FREE.store(false, Ordering::SeqCst);
+    done("says when the plan has no models");
+
+    zed::IS_REVOKED.store(true, Ordering::SeqCst);
+    let mut client = Client::start(program, home, false, log);
+    let refused = client.ask("session/new", new);
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    client.leave();
+    assert!(!login.exists());
+    assert!(!home.join("opened").exists(), "it opened a page by itself");
+    zed::IS_REVOKED.store(false, Ordering::SeqCst);
+    done("a login that stopped working is dropped, and no page opens");
+
+    assert_eq!(std::fs::read_to_string(settings_file).unwrap(), settings);
 }

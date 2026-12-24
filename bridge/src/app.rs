@@ -19,6 +19,8 @@ use reqwest_client::ReqwestClient;
 use serde_json::{Map, Value, json};
 use settings::{Settings as _, SettingsStore};
 
+use crate::login;
+
 pub struct AppState {
     pub languages: Arc<LanguageRegistry>,
     pub client: Arc<Client>,
@@ -56,7 +58,8 @@ pub fn init(cx: &mut App) -> Arc<AppState> {
     };
     cx.set_http_client(Arc::new(http));
 
-    // Zed's hosted models want a Zed sign-in, which this never does: only the person's own keys.
+    // For a Zed sign-in, when the person makes one here (`login`).
+    login::init(cx);
     let client = Client::production(cx);
     cx.set_http_client(client.http_client());
 
@@ -125,7 +128,7 @@ pub fn init(cx: &mut App) -> Arc<AppState> {
 }
 
 /// The person's Zed settings, read and never written, with this program's changes in memory: no
-/// telemetry, and the MCP servers the client gave its sessions.
+/// telemetry, a login apart from Zed's, and the MCP servers the client gave its sessions.
 pub fn load_settings(servers: &Map<String, Value>, cx: &mut App) -> Result<()> {
     let text = std::fs::read_to_string(paths::settings_file()).unwrap_or_default();
     let mut settings = if text.trim().is_empty() {
@@ -136,10 +139,18 @@ pub fn load_settings(servers: &Map<String, Value>, cx: &mut App) -> Result<()> {
     let Some(root) = settings.as_object_mut() else {
         anyhow::bail!("settings.json isn't an object");
     };
-    root.insert(
-        "telemetry".into(),
-        json!({ "diagnostics": false, "metrics": false }),
-    );
+    // The rest of it stays: whether Anthropic may keep what's sent is the person's choice.
+    let telemetry = root.entry("telemetry").or_insert_with(|| json!({}));
+    if !telemetry.is_object() {
+        *telemetry = json!({});
+    }
+    telemetry["diagnostics"] = false.into();
+    telemetry["metrics"] = false.into();
+    let server = std::env::var("ZED_SERVER_URL").ok().unwrap_or_else(|| {
+        let server = root.get("server_url").and_then(Value::as_str);
+        server.unwrap_or("https://zed.dev").to_owned()
+    });
+    root.insert("credentials_url".into(), login::key(&server).into());
     if !servers.is_empty() {
         let own = root.entry("context_servers").or_insert_with(|| json!({}));
         if let Some(own) = own.as_object_mut() {
@@ -152,7 +163,7 @@ pub fn load_settings(servers: &Map<String, Value>, cx: &mut App) -> Result<()> {
 }
 
 /// Where this program keeps its own files.
-fn own_folder() -> PathBuf {
+pub fn own_folder() -> PathBuf {
     let home = paths::home_dir();
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/zed-agent-acp")

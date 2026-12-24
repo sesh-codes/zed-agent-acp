@@ -14,13 +14,14 @@ use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use futures::future::{FutureExt as _, Shared};
 use gpui::{App, AppContext as _, AsyncApp, Entity, Task};
-use language_model::{LanguageModelProviderId, LanguageModelRegistry};
+use language_model::{LanguageModelProviderId, LanguageModelRegistry, ZED_CLOUD_PROVIDER_ID};
 use project::Project;
 use serde_json::{Map, Value, json};
 use settings::Settings as _;
 use util::path_list::PathList;
 
 use crate::app::{self, AppState};
+use crate::login;
 use crate::rpc::{Incoming, Lines, Peer, RpcError};
 use crate::session::Session;
 
@@ -28,6 +29,8 @@ use crate::session::Session;
 const MODEL_WAIT: Duration = Duration::from_secs(10);
 /// How long looking for keys may take: macOS may be asking the person whether to allow it.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
+/// The one way to sign in, to a Zed account.
+const SIGN_IN_METHOD: &str = "zed-account";
 /// How long it waits for a folder's files to be listed. A huge one goes on without.
 const SCAN_WAIT: Duration = Duration::from_secs(5);
 
@@ -41,6 +44,10 @@ struct Server {
     servers: RefCell<Map<String, Value>>,
     asks_forms: Cell<bool>,
     signed_in: Shared<Task<()>>,
+    /// One look at the Zed login at a time.
+    account: futures::lock::Mutex<()>,
+    /// What `auth/status` said last.
+    told: RefCell<Value>,
 }
 
 pub fn run(
@@ -72,6 +79,8 @@ pub fn run(
         servers: RefCell::default(),
         asks_forms: Cell::new(false),
         signed_in,
+        account: Default::default(),
+        told: RefCell::default(),
     });
 
     cx.spawn(async move |cx| {
@@ -113,6 +122,15 @@ impl Server {
             "initialize" => {
                 self.asks_forms
                     .set(params["clientCapabilities"]["elicitation"].is_object());
+                let mut sign_in = json!({
+                    "id": SIGN_IN_METHOD, "name": "Zed account",
+                    "description": "For Zed's hosted models, with a Zed plan that has them",
+                });
+                // A client that runs it in a terminal can show the page on another machine.
+                if params["clientCapabilities"]["auth"]["terminal"] == true {
+                    sign_in["type"] = "terminal".into();
+                    sign_in["args"] = json!(["--sign-in"]);
+                }
                 Ok(Some(json!({
                     "protocolVersion": 1,
                     "agentInfo": {
@@ -123,14 +141,45 @@ impl Server {
                         "loadSession": true,
                         "promptCapabilities": { "image": true, "embeddedContext": true },
                         "mcpCapabilities": { "http": true },
+                        "auth": { "status": {}, "logout": {} },
                         "sessionCapabilities": {
                             "list": {}, "resume": {}, "additionalDirectories": {},
                             // Zed saves a thread it has open over what this wrote.
                             "fork": { "_meta": { "codes.sesh/copyImports": true } },
                         },
                     },
-                    "authMethods": [],
+                    "authMethods": [sign_in],
                 })))
+            }
+            "authenticate" => {
+                let method = text(&params, "methodId")?;
+                if method != SIGN_IN_METHOD {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("there's no sign-in {method}"),
+                    ));
+                }
+                let (client, users) = (&self.state.client, &self.state.user_store);
+                {
+                    let _one = self.account.lock().await;
+                    if !login::resume(client, users, cx).await? {
+                        login::sign_in(client, users, login::open_in_browser, cx).await?;
+                    }
+                }
+                self.tell_status(cx);
+                Ok(Some(json!({})))
+            }
+            "logout" => {
+                login::sign_out(&self.state.client, cx).await?;
+                self.tell_status(cx);
+                Ok(Some(json!({})))
+            }
+            "auth/status" => {
+                self.look_for_account(cx).await;
+                self.signed_in.clone().await;
+                let status = cx.update(|cx| self.status(cx));
+                *self.told.borrow_mut() = status.clone();
+                Ok(Some(status))
             }
             "session/new" => {
                 let (project, folders) = self.project(&params, cx).await?;
@@ -231,13 +280,84 @@ impl Server {
         Ok((project, PathList::new(&folders)))
     }
 
+    /// Signs in with the Zed login saved here, which may have been made since it was last looked
+    /// for. Someone with only their own keys never notices.
+    async fn look_for_account(&self, cx: &mut AsyncApp) {
+        let _one = self.account.lock().await;
+        if let Err(error) = login::resume(&self.state.client, &self.state.user_store, cx).await {
+            log::warn!("couldn't sign in to Zed: {error:#}");
+        }
+    }
+
+    /// Whether it can work, and on what, as ACP's `auth/status` says it.
+    fn status(&self, cx: &App) -> Value {
+        if let Some(account) = login::account(&self.state.client, &self.state.user_store, cx) {
+            return json!({ "state": "authenticated", "accounts": [
+                { "label": account.plan_name(), "name": account.name, "active": true },
+            ] });
+        }
+        // A provider's own key does without an account.
+        let has_model = LanguageModelRegistry::global(cx)
+            .read(cx)
+            .authenticated_default_model(cx)
+            .is_some();
+        json!({ "state": if has_model { "not_required" } else { "unauthenticated" } })
+    }
+
+    fn tell_status(&self, cx: &mut AsyncApp) {
+        let status = cx.update(|cx| self.status(cx));
+        if *self.told.borrow() != status {
+            self.peer.notify("auth/status_update", status.clone());
+            *self.told.borrow_mut() = status;
+        }
+    }
+
+    /// Zed's list of its models comes after the sign-in. Going on without it could start a thread
+    /// on another provider's model than the one chosen.
+    async fn wait_for_hosted_models(&self, cx: &mut AsyncApp) {
+        let step = Duration::from_millis(50);
+        let mut waited = Duration::ZERO;
+        while waited < MODEL_WAIT {
+            let settled = cx.update(|cx| {
+                let account = login::account(&self.state.client, &self.state.user_store, cx);
+                if !account.is_some_and(|account| account.has_models()) {
+                    return true;
+                }
+                let registry = LanguageModelRegistry::global(cx).read(cx);
+                let Some(provider) = registry.provider(&ZED_CLOUD_PROVIDER_ID) else {
+                    return true;
+                };
+                let models = provider.provided_models(cx);
+                // Listed is a moment before chosen.
+                let chosen = AgentSettings::get_global(cx).default_model.as_ref();
+                let is_coming = chosen.is_some_and(|chosen| {
+                    chosen.provider.0 == ZED_CLOUD_PROVIDER_ID.0.as_ref()
+                        && models.iter().any(|model| model.id.0 == chosen.model)
+                        && registry
+                            .default_model()
+                            .is_none_or(|model| model.provider_id != ZED_CLOUD_PROVIDER_ID)
+                });
+                !models.is_empty() && !is_coming
+            });
+            if settled {
+                return;
+            }
+            cx.background_executor().timer(step).await;
+            waited += step;
+        }
+    }
+
     /// Zed gives a thread its model as it starts, so there has to be one by then.
     async fn wait_for_model(&self, cx: &mut AsyncApp) -> Result<(), RpcError> {
+        self.look_for_account(cx).await;
+        self.wait_for_hosted_models(cx).await;
+        self.tell_status(cx);
         let has_model = |cx: &mut AsyncApp| {
+            // One stays chosen after its provider is signed out of.
             cx.update(|cx| {
                 LanguageModelRegistry::global(cx)
                     .read(cx)
-                    .default_model()
+                    .authenticated_default_model(cx)
                     .is_some()
             })
         };
@@ -260,6 +380,11 @@ impl Server {
         let missing = cx.update(|cx| {
             let chosen = AgentSettings::get_global(cx).default_model.clone()?;
             let id = LanguageModelProviderId::from(chosen.provider.0.clone());
+            // Without a plan that has them, it isn't the model that's missing.
+            let account = login::account(&self.state.client, &self.state.user_store, cx);
+            if id == ZED_CLOUD_PROVIDER_ID && !account.is_some_and(|account| account.has_models()) {
+                return None;
+            }
             let provider = LanguageModelRegistry::global(cx).read(cx).provider(&id)?;
             provider.is_authenticated(cx).then_some(chosen.model)
         });
@@ -267,15 +392,26 @@ impl Server {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 format!(
-                    "Zed's settings use {model}, which isn't available outside Zed or is gone. Choose another model in Zed's agent settings."
+                    "Zed's settings use {model}, which your account doesn't have or is gone. Choose another model in Zed's agent settings."
+                ),
+            ));
+        }
+        let account =
+            cx.update(|cx| login::account(&self.state.client, &self.state.user_store, cx));
+        if let Some(account) = account.filter(|account| !account.has_models()) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "You're signed in to Zed as {}, but your plan doesn't include Zed's hosted models. Upgrade it at zed.dev, or add a provider's API key in Zed's settings.",
+                    account.name
                 ),
             ));
         }
         Err(RpcError::new(
             RpcError::AUTH_REQUIRED,
-            "Zed's agent has no model to use. Add a provider's API key in Zed's settings, or set \
-             one in the environment, such as ANTHROPIC_API_KEY. Zed's own hosted models only work \
-             in Zed.",
+            "Zed's agent has no model to use. Sign in to Zed for its hosted models, add a \
+             provider's API key in Zed's settings, or set one in the environment, such as \
+             ANTHROPIC_API_KEY.",
         ))
     }
 

@@ -1,10 +1,12 @@
-//! A stand-in for Anthropic's API. What to do comes in the message: `SCENE run`.
+//! A stand-in for Anthropic's API, and for Zed's (`zed.rs`). What to do comes in the message: `SCENE run`.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+
+use crate::zed;
 
 /// Listens on a port of its own, which it returns.
 pub fn serve() -> u16 {
@@ -24,6 +26,7 @@ fn answer(stream: TcpStream) -> std::io::Result<()> {
     let mut first = String::new();
     reader.read_line(&mut first)?;
     let (mut length, mut chunked) = (0, false);
+    let mut headers = String::from("\r\n");
     loop {
         let mut line = String::new();
         reader.read_line(&mut line)?;
@@ -35,6 +38,7 @@ fn answer(stream: TcpStream) -> std::io::Result<()> {
             length = value.trim().parse().unwrap_or(0);
         }
         chunked |= line.starts_with("transfer-encoding:") && line.contains("chunked");
+        headers += &format!("{line}\r\n");
     }
     let mut body = Vec::new();
     if chunked {
@@ -54,6 +58,31 @@ fn answer(stream: TcpStream) -> std::io::Result<()> {
         reader.read_exact(&mut body)?;
     }
 
+    let mut words = first.split(' ');
+    let (method, target) = (
+        words.next().unwrap_or_default(),
+        words.next().unwrap_or_default(),
+    );
+    let hosted = match zed::answer(method, target, &headers) {
+        Some(zed::Answer::Model) => true,
+        Some(answer) => {
+            let (status, header, body) = match answer {
+                zed::Answer::Json(body) => ("200 OK", "x-kind: json".to_owned(), body.to_string()),
+                zed::Answer::Redirect(to) => {
+                    ("302 Found", format!("location: {to}"), String::new())
+                }
+                zed::Answer::Status(status) => (status, "x-kind: none".to_owned(), String::new()),
+                zed::Answer::Model => unreachable!(),
+            };
+            return write!(
+                stream,
+                "HTTP/1.1 {status}\r\n{header}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        None => false,
+    };
+
     if first.contains("/v1/models") {
         let models = json!({ "data": [
             { "type": "model", "id": "claude-stand-in", "display_name": "Stand-in", "created_at": "2026-01-01T00:00:00Z", "max_input_tokens": 200000, "max_tokens": 8000 },
@@ -65,15 +94,31 @@ fn answer(stream: TcpStream) -> std::io::Result<()> {
             models.len()
         );
     }
-    let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let mut request: Value = serde_json::from_slice(&body).unwrap_or_default();
+    if hosted {
+        request = request["provider_request"].take();
+    }
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n{}connection: close\r\n\r\n",
+        if hosted {
+            "x-zed-server-supports-status-messages: true\r\n"
+        } else {
+            ""
+        }
     )?;
     let (blocks, pause) = play(&request);
-    let mut send = |event: Value| {
+    let mut send = |event: Value| -> std::io::Result<()> {
         let kind = event["type"].as_str().unwrap_or_default().to_owned();
-        write!(stream, "event: {kind}\ndata: {event}\n\n").and_then(|()| stream.flush())
+        if hosted {
+            writeln!(stream, "{}", json!({ "event": event }))?;
+            if kind == "message_stop" {
+                writeln!(stream, "{}", json!({ "status": "stream_ended" }))?;
+            }
+        } else {
+            write!(stream, "event: {kind}\ndata: {event}\n\n")?;
+        }
+        stream.flush()
     };
     send(json!({ "type": "message_start", "message": {
         "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-stand-in",

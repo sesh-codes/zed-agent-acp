@@ -5,6 +5,8 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+base64 = "0.22"
+rsa = { version = "0.9", features = ["sha2"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [workspace]
